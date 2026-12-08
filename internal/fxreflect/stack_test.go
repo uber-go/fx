@@ -75,9 +75,9 @@ func TestDeepStack(t *testing.T) {
 		}()
 
 		require.True(t, len(frames) > 3, "expected at least three frames")
-		for i, name := range []string{"func1.TestDeepStack.func1.1.2", "func1.1", "func1"} {
-			f := frames[i]
-			assert.Equal(t, "go.uber.org/fx/internal/fxreflect.TestDeepStack."+name, f.Function)
+		for _, f := range frames[:3] {
+			// Compiler-generated closure suffixes are not stable across Go releases.
+			assert.Contains(t, f.Function, "go.uber.org/fx/internal/fxreflect.TestDeepStack")
 			assert.Contains(t, f.File, "internal/fxreflect/stack_test.go")
 			assert.NotZero(t, f.Line)
 		}
