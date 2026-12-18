@@ -85,7 +85,7 @@ func Populate(targets ...any) Option {
 		default:
 			rt = reflect.TypeOf(t)
 		}
-		if rt.Kind() != reflect.Ptr {
+		if rt.Kind() != reflect.Pointer {
 			return Error(fmt.Errorf("failed to Populate: target %v is not a pointer type, got %T", i+1, t))
 		}
 		fields[i+1] = reflect.StructField{

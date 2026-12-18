@@ -1299,7 +1299,7 @@ func (at *asAnnotation) apply(ann *annotated) error {
 			continue
 		}
 		t := reflect.TypeOf(typ)
-		if t.Kind() != reflect.Ptr || t.Elem().Kind() != reflect.Interface {
+		if t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Interface {
 			return fmt.Errorf("fx.As: argument must be a pointer to an interface: got %v", t)
 		}
 		t = t.Elem()
@@ -1498,7 +1498,7 @@ func (fr *fromAnnotation) apply(ann *annotated) error {
 			return errors.New("fx.From: cannot annotate a variadic argument")
 		}
 		t := reflect.TypeOf(typ)
-		if t == nil || t.Kind() != reflect.Ptr {
+		if t == nil || t.Kind() != reflect.Pointer {
 			return fmt.Errorf("fx.From: argument must be a pointer to a type that implements some interface: got %v", t)
 		}
 		fr.types[i] = t.Elem()
