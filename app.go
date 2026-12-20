@@ -158,6 +158,49 @@ func (t stopTimeoutOption) String() string {
 	return fmt.Sprintf("fx.StopTimeout(%v)", time.Duration(t))
 }
 
+// HookStopTimeout bounds how long each individual [OnStop] hook may run.
+//
+// Without it, all OnStop hooks share the single budget set by [StopTimeout],
+// so one slow hook can leave later hooks with no time to release their
+// resources. With it, each hook receives a context that expires after the
+// shorter of this duration and the time remaining in the application's stop
+// budget. When that context expires, the hook is expected to stop waiting,
+// do any final cleanup, and return so that the next hook can run.
+//
+// Fx still waits for a hook to return, and [StopTimeout] remains the hard
+// limit for the whole shutdown. Hooks that ignore their context are not
+// interrupted: Go cannot terminate a goroutine from outside.
+//
+// A hook that returns a context deadline error because of this limit has its
+// error wrapped with the hook name and the configured duration. Use
+// [errors.Is] with [context.DeadlineExceeded] to detect it.
+//
+// Defaults to zero, which disables the per-hook limit. Negative values are
+// invalid. This option must be passed to the top-level [New], not to [Module].
+func HookStopTimeout(v time.Duration) Option {
+	return hookStopTimeoutOption(v)
+}
+
+type hookStopTimeoutOption time.Duration
+
+func (t hookStopTimeoutOption) apply(m *module) {
+	switch {
+	case m.parent != nil:
+		m.app.err = multierr.Append(m.app.err, errors.New(
+			"fx.HookStopTimeout Option should be passed to top-level App, "+
+				"not to fx.Module"))
+	case t < 0:
+		m.app.err = multierr.Append(m.app.err, fmt.Errorf(
+			"fx.HookStopTimeout must not be negative, got %v", time.Duration(t)))
+	default:
+		m.app.hookStopTimeout = time.Duration(t)
+	}
+}
+
+func (t hookStopTimeoutOption) String() string {
+	return fmt.Sprintf("fx.HookStopTimeout(%v)", time.Duration(t))
+}
+
 // RecoverFromPanics causes panics that occur in functions given to [Provide],
 // [Decorate], and [Invoke] to be recovered from.
 // This error can be retrieved as any other error, by using (*App).Err().
@@ -308,6 +351,8 @@ type App struct {
 	// Timeouts used
 	startTimeout time.Duration
 	stopTimeout  time.Duration
+	// Per-hook OnStop limit; zero means disabled.
+	hookStopTimeout time.Duration
 	// Decides how we react to errors when building the graph.
 	errorHooks []ErrorHandler
 	validate   bool
@@ -460,7 +505,8 @@ func New(opts ...Option) *App {
 	// - appLogger ensures that the lifecycle always logs events to the
 	//   "current" logger associated with the fx.App.
 	app.lifecycle = &lifecycleWrapper{
-		lifecycle.New(appLogger{app}, app.clock),
+		lifecycle.New(appLogger{app}, app.clock,
+			lifecycle.WithHookStopTimeout(app.hookStopTimeout)),
 	}
 
 	containerOptions := []dig.Option{

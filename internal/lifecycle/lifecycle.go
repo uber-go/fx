@@ -161,11 +161,31 @@ type Lifecycle struct {
 	stopRecords  HookRecords
 	runningHook  Hook
 	mu           sync.Mutex
+
+	// hookStopTimeout bounds each individual OnStop hook.
+	// Zero means no per-hook limit.
+	hookStopTimeout time.Duration
+}
+
+// An Option configures a Lifecycle.
+type Option func(*Lifecycle)
+
+// WithHookStopTimeout bounds how long each OnStop hook may run.
+//
+// Each hook receives a context that expires after the shorter of d and the
+// time remaining on the context passed to Stop. A value of zero (the default)
+// disables the per-hook limit.
+func WithHookStopTimeout(d time.Duration) Option {
+	return func(l *Lifecycle) { l.hookStopTimeout = d }
 }
 
 // New constructs a new Lifecycle.
-func New(logger fxevent.Logger, clock fxclock.Clock) *Lifecycle {
-	return &Lifecycle{logger: logger, clock: clock}
+func New(logger fxevent.Logger, clock fxclock.Clock, opts ...Option) *Lifecycle {
+	l := &Lifecycle{logger: logger, clock: clock}
+	for _, opt := range opts {
+		opt(l)
+	}
+	return l
 }
 
 // Append adds a Hook to the lifecycle.
@@ -337,9 +357,30 @@ func (l *Lifecycle) runStopHook(ctx context.Context, hook Hook) (runtime time.Du
 		})
 	}()
 
+	// With a per-hook timeout, the hook's context expires after
+	// min(hookStopTimeout, time left on ctx): a derived context can never
+	// outlive its parent, so no explicit min() is needed.
+	hookCtx := ctx
+	if l.hookStopTimeout > 0 {
+		var cancel context.CancelFunc
+		hookCtx, cancel = l.clock.WithTimeout(ctx, l.hookStopTimeout)
+		defer cancel()
+	}
+
 	begin := l.clock.Now()
-	err = hook.OnStop(ctx)
-	return l.clock.Since(begin), err
+	err = hook.OnStop(hookCtx)
+	runtime = l.clock.Since(begin)
+
+	// The hook gave up because its own slice ran out while the
+	// application-wide budget was still alive. Say so, keeping the
+	// original error available through errors.Is/As.
+	if err != nil && l.hookStopTimeout > 0 &&
+		ctx.Err() == nil && hookCtx.Err() != nil &&
+		errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("OnStop hook %v exceeded its %v per-hook stop timeout: %w",
+			funcName, l.hookStopTimeout, err)
+	}
+	return runtime, err
 }
 
 // RunningHookCaller returns the name of the hook that was running when a Start/Stop
