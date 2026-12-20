@@ -2755,3 +2755,84 @@ func (h testErrorHandler) HandleError(err error) {
 func (h testErrorHandler) String() string {
 	return h.t.Name()
 }
+
+func TestHookStopTimeout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("String", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, "fx.HookStopTimeout(3s)", HookStopTimeout(3*time.Second).String())
+	})
+
+	t.Run("NegativeIsRejected", func(t *testing.T) {
+		t.Parallel()
+		err := New(NopLogger, HookStopTimeout(-time.Second)).Err()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must not be negative")
+	})
+
+	t.Run("ZeroIsAccepted", func(t *testing.T) {
+		t.Parallel()
+		require.NoError(t, New(NopLogger, HookStopTimeout(0)).Err())
+	})
+
+	t.Run("RejectedInsideModule", func(t *testing.T) {
+		t.Parallel()
+		err := New(NopLogger, Module("m", HookStopTimeout(time.Second))).Err()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "should be passed to top-level App")
+	})
+
+	t.Run("EndToEndSlowHookDoesNotStarveOthers", func(t *testing.T) {
+		t.Parallel()
+
+		var order []string
+		app := New(
+			NopLogger,
+			StopTimeout(10*time.Second),
+			HookStopTimeout(50*time.Millisecond),
+			Invoke(func(lc Lifecycle) {
+				lc.Append(StopHook(func(context.Context) error {
+					order = append(order, "database")
+					return nil
+				}))
+				lc.Append(StopHook(func(ctx context.Context) error {
+					<-ctx.Done()
+					order = append(order, "http")
+					return ctx.Err()
+				}))
+			}),
+		)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, app.Start(ctx))
+
+		begin := time.Now()
+		err := app.Stop(ctx)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, []string{"http", "database"}, order)
+		assert.Less(t, time.Since(begin), 5*time.Second)
+	})
+
+	t.Run("WithoutOptionBehaviorIsUnchanged", func(t *testing.T) {
+		t.Parallel()
+
+		var databaseRan bool
+		app := New(
+			NopLogger,
+			Invoke(func(lc Lifecycle) {
+				lc.Append(StopHook(func(context.Context) error { databaseRan = true; return nil }))
+				lc.Append(StopHook(func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }))
+			}),
+		)
+		require.NoError(t, app.Start(context.Background()))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, app.Stop(ctx), context.DeadlineExceeded)
+		assert.False(t, databaseRan, "shared budget exhausted by the first hook starves the second")
+	})
+}

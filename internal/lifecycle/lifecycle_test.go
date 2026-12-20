@@ -378,3 +378,162 @@ func TestHookRecordsFormat(t *testing.T) {
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
+
+func TestLifecycleStopHookTimeout(t *testing.T) {
+	t.Parallel()
+
+	newStarted := func(t *testing.T, timeout time.Duration, hooks ...Hook) *Lifecycle {
+		l := New(testLogger(t), fxclock.System, WithHookStopTimeout(timeout))
+		for _, h := range hooks {
+			l.Append(h)
+		}
+		require.NoError(t, l.Start(context.Background()))
+		return l
+	}
+
+	t.Run("UnsetLeavesContextUntouched", func(t *testing.T) {
+		t.Parallel()
+
+		var got context.Context
+		l := newStarted(t, 0, Hook{OnStop: func(ctx context.Context) error {
+			got = ctx
+			return nil
+		}})
+
+		parent, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.NoError(t, l.Stop(parent))
+		assert.True(t, got == parent, "hook must receive the exact context given to Stop")
+	})
+
+	t.Run("DeadlineNeverExceedsAppBudget", func(t *testing.T) {
+		t.Parallel()
+
+		var got time.Time
+		l := newStarted(t, time.Hour, Hook{OnStop: func(ctx context.Context) error {
+			got, _ = ctx.Deadline()
+			return nil
+		}})
+
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		want, _ := parent.Deadline()
+		require.NoError(t, l.Stop(parent))
+		assert.True(t, got.Equal(want), "deadline should be capped at the parent's: got %v want %v", got, want)
+	})
+
+	t.Run("DeadlineUsesHookTimeoutWhenShorter", func(t *testing.T) {
+		t.Parallel()
+
+		var got time.Time
+		l := newStarted(t, 3*time.Second, Hook{OnStop: func(ctx context.Context) error {
+			got, _ = ctx.Deadline()
+			return nil
+		}})
+
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		parentDeadline, _ := parent.Deadline()
+		require.NoError(t, l.Stop(parent))
+		assert.True(t, got.Before(parentDeadline), "hook deadline should be earlier than the parent's")
+		assert.WithinDuration(t, time.Now().Add(3*time.Second), got, time.Second)
+	})
+
+	t.Run("SlowHookDoesNotStarveLaterHooks", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			cleanedUp  bool
+			cleanupErr error
+		)
+		l := newStarted(t, 50*time.Millisecond,
+			// Registered first, so it stops last (think: database).
+			Hook{OnStop: func(ctx context.Context) error {
+				cleanupErr = ctx.Err()
+				cleanedUp = true
+				return nil
+			}},
+			// Registered last, so it stops first (think: HTTP server).
+			Hook{OnStop: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}},
+		)
+
+		parent, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		begin := time.Now()
+		err := l.Stop(parent)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Contains(t, err.Error(), "per-hook stop timeout")
+		assert.True(t, cleanedUp, "later hook must still run")
+		assert.NoError(t, cleanupErr, "later hook must get a live context")
+		assert.Less(t, time.Since(begin), 5*time.Second, "must not wait for the app-wide budget")
+	})
+
+	t.Run("HookFinishingAfterCancellationReportsNoError", func(t *testing.T) {
+		t.Parallel()
+
+		l := newStarted(t, 20*time.Millisecond, Hook{OnStop: func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil // cooperative: noticed the cancellation and cleaned up
+		}})
+		assert.NoError(t, l.Stop(context.Background()))
+	})
+
+	t.Run("AppBudgetExhaustedIsNotBlamedOnHook", func(t *testing.T) {
+		t.Parallel()
+
+		l := newStarted(t, time.Hour, Hook{OnStop: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}})
+
+		parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err := l.Stop(parent)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotContains(t, err.Error(), "per-hook stop timeout")
+	})
+
+	t.Run("RemainingHooksSkippedOnceAppBudgetIsGone", func(t *testing.T) {
+		t.Parallel()
+
+		var ranLast bool
+		l := newStarted(t, time.Hour,
+			Hook{OnStop: func(context.Context) error { ranLast = true; return nil }},
+			Hook{OnStop: func(ctx context.Context) error { <-ctx.Done(); return nil }},
+		)
+
+		parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, l.Stop(parent), context.DeadlineExceeded)
+		assert.False(t, ranLast, "existing behavior: hooks are skipped once the app-wide budget is exhausted")
+	})
+
+	t.Run("OtherErrorsAreNotWrapped", func(t *testing.T) {
+		t.Parallel()
+
+		sentinel := errors.New("close failed")
+		l := newStarted(t, time.Second, Hook{OnStop: func(context.Context) error { return sentinel }})
+
+		err := l.Stop(context.Background())
+		assert.Equal(t, sentinel, err)
+	})
+
+	t.Run("ErrorsFromAllHooksAreCombinedInOrder", func(t *testing.T) {
+		t.Parallel()
+
+		e1, e2 := errors.New("first"), errors.New("second")
+		l := newStarted(t, time.Second,
+			Hook{OnStop: func(context.Context) error { return e1 }},
+			Hook{OnStop: func(context.Context) error { return e2 }},
+		)
+		errs := multierr.Errors(l.Stop(context.Background()))
+		assert.Equal(t, []error{e2, e1}, errs, "stop runs in reverse order")
+	})
+}
