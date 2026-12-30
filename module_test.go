@@ -595,6 +595,10 @@ func TestModuleFailures(t *testing.T) {
 				desc: "Logger Option",
 				opt:  fx.Logger(log.New(&bytes.Buffer{}, "", 0)),
 			},
+			{
+				desc: "RecoverFromPanics Option",
+				opt:  fx.RecoverFromPanics(),
+			},
 		}
 
 		for _, tt := range tests {
